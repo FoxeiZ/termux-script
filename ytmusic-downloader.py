@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import json
 import os
 import re
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -366,7 +369,7 @@ def should_replace_text(original: str, enriched: str) -> bool:
 
 
 def update_enriched_metadata(information: dict[str, Any], enriched: EnrichTrackData) -> None:
-    for field in ["title"]:  # expand this later?
+    for field in ["title"]:
         if field in enriched:
             original_val = information.get(field)
             if not original_val:
@@ -377,6 +380,20 @@ def update_enriched_metadata(information: dict[str, Any], enriched: EnrichTrackD
                 print(f"Replacing {field} from {original_val!r} to {enriched[field]!r}")
                 information[field] = enriched[field]
 
+    if not information.get("album") and (album := enriched.get("album")):
+        information["album"] = album
+    if not information.get("artist") and (artist := enriched.get("artist")):
+        artists = enriched.get("artists") or [artist]
+        information.update(
+            {
+                "artists": artists,
+                "creators": enriched.get("creators") or artists,
+                "artist": ", ".join(artists),
+                "creator": ", ".join(artists),
+            }
+        )
+    if not information.get("meta_date") and (release_year := enriched.get("release_year")):
+        information["meta_date"] = str(release_year)
     if "genre" in enriched:
         information["meta_genre"] = enriched["genre"]
     if isrc := enriched.get("isrc"):
@@ -558,7 +575,10 @@ class MetadataPluginBase:
         )
         self.artist = artists_list[0] if artists_list else ""
         self.artists = artists_list
-        self.album = info.get("album") or info.get("playlist_title") or ""
+        # avoid passing playlist title as an album name to metadata/lyrics plugins
+        raw_album = info.get("album") or ""
+        playlist_title = info.get("playlist_title") or ""
+        self.album = "" if raw_album == playlist_title else raw_album
         self.duration: float | None = float(info["duration"]) if info.get("duration") else None
         self.tags: list[str] = info.get("tags") or []
         self.uploader: str = info.get("uploader") or info.get("channel") or ""
@@ -1003,8 +1023,21 @@ class ShazamPlugin(MetadataPluginBase):
         self._cached_song_attr: ShazamSongAttributes | None = None
         self._cached_track_id: str | None = None
 
+    @staticmethod
+    def _is_token_expired(token: str) -> bool:
+        try:
+            parts = token.split(".")
+            if len(parts) != 3:
+                return True
+            payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(payload_b64))
+            exp = payload.get("exp")
+            return not isinstance(exp, (int, float)) or exp <= time.time() + 60
+        except Exception:
+            return True
+
     def _get_developer_token(self, force_refresh: bool = False) -> str | None:
-        if not force_refresh and self._developer_token:
+        if not force_refresh and self._developer_token and not self._is_token_expired(self._developer_token):
             return self._developer_token
         return self._refresh_developer_token()
 
@@ -1016,16 +1049,17 @@ class ShazamPlugin(MetadataPluginBase):
                 follow_redirects=True,
             )
             scripts: list[str] = re.findall(r'src="([^"]+/assets/index~[^"]+\.js)"', r.text)
+            if not scripts:
+                scripts = re.findall(r'src="([^"]+\.js)"', r.text)
             for s in scripts:
                 if not s.startswith("http"):
                     s = "https://music.apple.com" + s  # noqa: PLW2901
                 res = self.session.get(s, headers={"User-Agent": "Mozilla/5.0"}, follow_redirects=True)
-                m = re.search(r'(?:const|let|var)\s+\$c\s*=\s*"([^"]+)"', res.text) or re.search(
-                    r'\$c\s*=\s*"([^"]+)"', res.text
-                )
-                if m:
-                    ShazamPlugin._developer_token = m.group(1)
-                    return ShazamPlugin._developer_token
+                jwts = re.findall(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", res.text)
+                for candidate in jwts:
+                    if not self._is_token_expired(candidate):
+                        ShazamPlugin._developer_token = candidate
+                        return ShazamPlugin._developer_token
         except Exception as e:
             self.to_screen(f"Error fetching Apple Music token: {e}")
         return self._developer_token
@@ -1331,7 +1365,6 @@ class LrcLibPlugin(MetadataPluginBase):
 
     def __init__(self, info: dict[str, Any], to_screen: Callable[[str], None] | None = None):
         super().__init__(info, to_screen=to_screen)
-        self.album = info.get("album") or info.get("playlist_title") or ""
         self._lyrics_data: LrcLibResponse | None = None
 
     def find_lyrics(
@@ -1465,9 +1498,76 @@ def find_album_info(video_id: str) -> Mapping[str, Any]:
     return fetch_album_info(album_browse_id)
 
 
+@cache
+def _parse_album_header(album_browse_id: str) -> dict[str, Any]:
+    album_details = InnerTubeBase().fetch_browse(album_browse_id)
+    try:
+        return album_details["contents"]["twoColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["content"][
+            "sectionListRenderer"
+        ]["contents"][0]["musicResponsiveHeaderRenderer"]
+    except (KeyError, IndexError):
+        return {}
+
+
+@cache
+def _parse_album_title(album_browse_id: str) -> str:
+    header = _parse_album_header(album_browse_id)
+    runs = header.get("title", {}).get("runs", [])
+    title = "".join(r.get("text", "") for r in runs).strip()
+    if not title:
+        raise ValueError("Album title not found from the album.")
+    return re.sub(r"^Album - ", "", title).strip()
+
+
+@cache
+def _fetch_album_track_ids(album_browse_id: str) -> list[str]:
+    album_details = InnerTubeBase().fetch_browse(album_browse_id)
+    sec = (
+        album_details.get("contents", {})
+        .get("twoColumnBrowseResultsRenderer", {})
+        .get("secondaryContents", {})
+    )
+    track_ids: list[str] = []
+
+    def walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            if "musicResponsiveListItemRenderer" in obj:
+                item = obj["musicResponsiveListItemRenderer"]
+                vid = item.get("playlistItemData", {}).get("videoId")
+                if not vid:
+                    vid = (
+                        item.get("overlay", {})
+                        .get("musicItemThumbnailOverlayRenderer", {})
+                        .get("content", {})
+                        .get("musicPlayButtonRenderer", {})
+                        .get("playNavigationEndpoint", {})
+                        .get("watchEndpoint", {})
+                        .get("videoId")
+                    )
+                if isinstance(vid, str) and vid:
+                    track_ids.append(vid)
+            for value in obj.values():
+                walk(value)
+        elif isinstance(obj, list):
+            for entry in obj:
+                walk(entry)
+
+    walk(sec)
+    return track_ids
+
+
 def get_track_num(video_id: str) -> str:
     """Find track number from related album info."""
-    album_info = find_album_info(video_id)
+    album_browse_id = find_album_browse_id(video_id)
+    if not album_browse_id:
+        raise ValueError("Failed to fetch album URL")
+
+    track_ids = _fetch_album_track_ids(album_browse_id)
+    for idx, vid in enumerate(track_ids, start=1):
+        if vid == video_id:
+            return f"{idx:02d}"
+
+    album_info = fetch_album_info(album_browse_id)
     for idx, entry in enumerate(album_info.get("entries", []), start=1):
         if entry.get("id") == video_id:
             return f"{idx:02d}"
@@ -1477,40 +1577,35 @@ def get_track_num(video_id: str) -> str:
 
 @cache
 def _parse_release_year(album_browse_id: str) -> str:
-    album_details = InnerTubeBase().fetch_browse(album_browse_id)
-    try:
-        year = album_details["contents"]["twoColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["content"][
-            "sectionListRenderer"
-        ]["contents"][0]["musicResponsiveHeaderRenderer"]["subtitle"]["runs"][-1]["text"]
-        return year
-    except (KeyError, IndexError):
-        raise ValueError("Release year not found from the album.") from None
+    header = _parse_album_header(album_browse_id)
+    runs = header.get("subtitle", {}).get("runs", [])
+    for run in reversed(runs):
+        m = re.search(r"\b(19|20)\d{2}\b", str(run.get("text", "")))
+        if m:
+            return m.group(0)
+    raise ValueError("Release year not found from the album.")
 
 
 def get_release_year_from_album(video_id: str) -> str:
     album_browse_id = find_album_browse_id(video_id)
+    if not album_browse_id:
+        raise ValueError("Failed to fetch album URL")
     return _parse_release_year(album_browse_id)
 
 
 @cache
 def _parse_album_artist(album_browse_id: str) -> str:
-    album_details = InnerTubeBase().fetch_browse(album_browse_id)
+    header = _parse_album_header(album_browse_id)
     try:
-        # album_artist = album_details["contents"]["twoColumnBrowseResultsRenderer"]["secondaryContents"][
-        #     "sectionListRenderer"
-        # ]["contents"][-1]["musicCarouselShelfRenderer"]["contents"][1]["musicTwoRowItemRenderer"]["subtitle"]["runs"][
-        #     -1
-        # ]["text"]
-        album_artist = album_details["contents"]["twoColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["content"][
-            "sectionListRenderer"
-        ]["contents"][0]["musicResponsiveHeaderRenderer"]["straplineTextOne"]["runs"][0]["text"]
-        return album_artist
+        return header["straplineTextOne"]["runs"][0]["text"]
     except (KeyError, IndexError):
         raise ValueError("Album artist not found from the album.") from None
 
 
 def get_album_artist(video_id: str) -> str:
     album_browse_id = find_album_browse_id(video_id)
+    if not album_browse_id:
+        raise ValueError("Failed to fetch album URL")
     return _parse_album_artist(album_browse_id)
 
 
@@ -1528,16 +1623,22 @@ def is_various_artist(album_browse_id: str) -> bool:
 
 
 class ExtraMetadataPP(PostProcessor):
-    def run(self, information: dict[str, Any]) -> tuple[list[Any], dict[str, Any]]:
-        self.to_screen("Checking metadata...")
-        video_id = information["id"]
-
+    @staticmethod
+    def _normalize_artists(information: dict[str, Any]) -> None:
         chnl = information.get("channel") or information.get("uploader") or ""
-        if chnl.endswith(" - Topic"):
-            raw = information.get("artists") or information.get("artist", "").split(", ")
-            artists: list[str] = list(dict.fromkeys(filter(None, raw)))
-            if not artists:
-                artists = [chnl.replace(" - Topic", "")]
+        raw = information.get("artists") or information.get("creators")
+        if isinstance(raw, str):
+            raw_list = [a.strip() for a in raw.split(", ")]
+        elif isinstance(raw, list):
+            raw_list = [str(a).strip() for a in raw]
+        else:
+            raw_str = information.get("artist") or ""
+            raw_list = [a.strip() for a in raw_str.split(", ")] if raw_str else []
+
+        artists: list[str] = list(dict.fromkeys(filter(None, raw_list)))
+        if not artists and chnl.endswith(" - Topic"):
+            artists = [chnl.removesuffix(" - Topic")]
+        if artists:
             information.update(
                 {
                     "artists": artists,
@@ -1547,6 +1648,21 @@ class ExtraMetadataPP(PostProcessor):
                 }
             )
 
+    def run(self, information: dict[str, Any]) -> tuple[list[Any], dict[str, Any]]:
+        self.to_screen("Checking metadata...")
+        video_id = information["id"]
+
+        self._normalize_artists(information)
+
+        if information.get("album"):
+            information["album"] = re.sub(r"^Album - ", "", str(information["album"])).strip()
+
+        browse_id = find_album_browse_id(video_id)
+
+        if not information.get("album") and browse_id:
+            with contextlib.suppress(ValueError):
+                information["album"] = _parse_album_title(browse_id)
+
         if not (information.get("playlist_id") or "").startswith("OLAK5uy_"):
             self.to_screen("Not an album context, getting metadata for album manually")
             try:
@@ -1555,25 +1671,25 @@ class ExtraMetadataPP(PostProcessor):
                 self.to_screen("Hmm, doesn't look like an album. Skipping...")
 
         try:
-            information["meta_album_artist"] = get_album_artist(video_id)
+            if not browse_id:
+                raise ValueError("No album browse ID")
+            information["meta_album_artist"] = _parse_album_artist(browse_id)
         except ValueError:
             self.to_screen("No album artist found from innertube data, trying legacy methods...")
             try:
-                browse_id = find_album_browse_id(video_id)
                 if browse_id and is_various_artist(browse_id):
                     self.to_screen("Album is a Various Artists compilation")
                     information["meta_album_artist"] = "Various Artists"
             except ValueError:
                 self.to_screen("Hmm, doesn't look like an album. Skipping...")
 
-        if not information.get("meta_album_artist") or information.get("meta_album_artist") == "NA":
-            self.to_screen("No album artist info found, using track artist instead")
-            information["meta_album_artist"] = information.get("artist") or "Unknown Artist"
+        if not information.get("meta_date") and information.get("release_year"):
+            information["meta_date"] = str(information["release_year"])
 
-        if not information.get("meta_date"):
+        if not information.get("meta_date") and browse_id:
             self.to_screen("No release year found, getting info from innertube album data...")
             try:
-                information["meta_date"] = get_release_year_from_album(video_id)
+                information["meta_date"] = _parse_release_year(browse_id)
             except ValueError:
                 self.to_screen("Release year not found from the album. Too bad...")
 
@@ -1589,6 +1705,16 @@ class ExtraMetadataPP(PostProcessor):
                     update_enriched_metadata(information, enriched)
             except Exception as e:
                 self.to_screen(f"Failed to enrich track metadata from {plugin.__class__.__name__}: {e}")
+
+        if not information.get("album"):
+            fallback_album = information.get("playlist_title") or "Unknown Album"
+            information["album"] = re.sub(r"^Album - ", "", str(fallback_album)).strip()
+
+        if not information.get("meta_album_artist") or information.get("meta_album_artist") == "NA":
+            self.to_screen("No album artist info found, using track artist instead")
+            information["meta_album_artist"] = (
+                information.get("artist") or information.get("uploader") or "Unknown Artist"
+            )
 
         return [], information
 
@@ -1852,7 +1978,7 @@ class SaveLyricsToFilePP(PostProcessor):
 
 ytdl_opts = {
     "extract_flat": False,
-    "format": "bestaudio[ext=webm]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best/b",
+    "format": "bestaudio[abr>=200][ext=webm]/bestaudio[abr>=200][acodec=opus]/bestaudio[abr>=200]/bestaudio[ext=webm]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best/b",
     "fragment_retries": 10,
     "ignoreerrors": "only_download",
     "outtmpl": {
@@ -1894,11 +2020,6 @@ ytdl_opts = {
                     MetadataParserPP.interpretter,
                     "%(track_number,playlist_index|01)s",
                     "%(track_number)s",
-                ),
-                (
-                    MetadataParserPP.interpretter,
-                    "%(album,playlist_title|Unknown Album)s",
-                    "%(album)s",
                 ),
                 (
                     MetadataParserPP.replacer,
@@ -1959,7 +2080,7 @@ ytdl_opts = {
         "youtube": {
             "lang": ["en"],
             "player_client": ["default", "-web_safari"],
-            "formats": "missing_pot",
+            "formats": ["missing_pot"],
         },
         "youtubepot-bgutilhttp": {"base_url": ["https://bgutil-ytdlp-pot-vercal.vercel.app"]},
     },
@@ -1981,8 +2102,8 @@ def deep_merge(target: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]
 
 if IS_TERMUX:
     termux_opts = {
-        "cachedir": "$HOME/.config/yt-dlp/",
-        "cookiefile": "$HOME/.config/yt-dlp/youtube.com_cookies.txt",
+        "cachedir": str(Path.home() / ".config/yt-dlp/"),
+        "cookiefile": str(Path.home() / ".config/yt-dlp/youtube.com_cookies.txt"),
         "allowed_extractors": ["^([yY].*?)([tT]).*e?$"],
         "outtmpl": {
             "default": "/sdcard/Music/%(album|Unknown Album)s/%(track_number,playlist_index)02d %(title)s.%(ext)s"
@@ -2028,10 +2149,18 @@ elif os.name == "nt":
     deep_merge(ytdl_opts, win_opts)
 
 
+def _clone_opts(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _clone_opts(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_opts(v) for v in value]
+    return value
+
+
 def download(url: str, extra_options: dict[str, Any] | None = None):
-    options = ytdl_opts.copy()
+    options = _clone_opts(ytdl_opts)
     if extra_options:
-        options.update(extra_options)
+        deep_merge(options, extra_options)
 
     with yt_dlp.YoutubeDL(options) as ydl:
         ydl.add_post_processor(ExtraMetadataPP(), when="pre_process")
