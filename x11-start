@@ -10,82 +10,89 @@ am start com.termux.x11/com.termux.x11.MainActivity -W
 sleep 2  # make sure the service started
 
 
-OPTSENV="DISPLAY=:1"
-VIRGL_ARGS=""
-ARGS=""
+OPTSENV=("DISPLAY=:1")
+VIRGL_ARGS=()
+CMD_ARGS=()
 GPU=0
+ZINK=0
+HAS_ANGLE=0
+SOCKET_PATH="${TMPDIR:-${PREFIX:-/data/data/com.termux/files/usr}/tmp}/.virgl_test"
 
-_additional_ld_lib_path=""
-_skip=0
+_pending_flag=""
 for arg in "$@"
 do
+    if [ -n "$_pending_flag" ]; then
+        VIRGL_ARGS+=("$_pending_flag" "$arg")
+        if [ "$_pending_flag" = "--socket-path" ]; then
+            SOCKET_PATH="$arg"
+        fi
+        _pending_flag=""
+        continue
+    fi
+
     case "$arg" in
-        --no-fork | --no-loop-or-fork | --multi-clients | --angle-gl | --angle-vulkan | --angle-null)
-            VIRGL_ARGS="${VIRGL_ARGS} ${arg}"
+        --no-fork | --no-loop-or-fork | --multi-clients)
+            VIRGL_ARGS+=("$arg")
+        ;;
+        --angle-gl | --angle-vulkan | --angle-null)
+            VIRGL_ARGS+=("$arg")
+            HAS_ANGLE=1
         ;;
         --rendernode | --socket-path)
-            _skip=1
+            _pending_flag="$arg"
         ;;
         --gpu)
             GPU=1
-            OPTSENV="${OPTSENV} GALLIUM_DRIVER=virpipe MESA_GL_VERSION_OVERRIDE=4.5"
-            #            if [ x"$_additional_ld_lib_path" == x"" ]; then
-            #                _additional_ld_lib_path="/data/data/com.termux/files/usr/opt/angle-android/gl"
-            #            fi
+            OPTSENV+=(
+                "GALLIUM_DRIVER=virpipe"
+                "MESA_GL_VERSION_OVERRIDE=4.5"
+                "MESA_GLSL_VERSION_OVERRIDE=450"
+                "MOZ_X11_EGL=0"
+            )
         ;;
-        #        --gl)
-        #            _additional_ld_lib_path="/data/data/com.termux/files/usr/opt/angle-android/gl"
-        #        ;;
-        #        --vulkan)
-        #            _additional_ld_lib_path="/data/data/com.termux/files/usr/opt/angle-android/vulkan"
-        #        ;;
-        #        --vulkan-null | --null)
-        #            _additional_ld_lib_path="/data/data/com.termux/files/usr/opt/angle-android/vulkan-null"
-        #        ;;
+        --zink)
+            ZINK=1
+            OPTSENV+=(
+                "MESA_LOADER_DRIVER_OVERRIDE=zink"
+                "GALLIUM_DRIVER=zink"
+                "MOZ_X11_EGL=0"
+            )
+        ;;
         *)
-            if [ "${_skip}" = 1 ];
-            then
-                VIRGL_ARGS="${VIRGL_ARGS} ${arg}"
-                _skip=0
-            else
-                ARGS="${ARGS} ${arg}"
-            fi
+            CMD_ARGS+=("$arg")
         ;;
     esac
 done
 
-#if [ x"$_additional_ld_lib_path" != x"" ]; then
-#        export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$_additional_ld_lib_path"
-#        export EPOXY_USE_ANGLE=1
-#fi
+if [ -n "$_pending_flag" ]; then
+    echo "warning: missing value for $_pending_flag" >&2
+fi
 
-if [ $GPU -eq 1 ]; then
-    /data/data/com.termux/files/usr/bin/virgl_test_server_android $VIRGL_ARGS &
+if [ "$GPU" -eq 1 ] && [ "$ZINK" -eq 0 ]; then
+    if [ "$HAS_ANGLE" -eq 0 ]; then
+        VIRGL_ARGS+=("--angle-gl")
+    fi
+    /data/data/com.termux/files/usr/bin/virgl_test_server_android "${VIRGL_ARGS[@]}" &
+    for ((i = 0; i < 50; i++)); do
+        [ -S "$SOCKET_PATH" ] && break
+        sleep 0.1
+    done
 fi
 
 echo
 echo '` args debug'
-echo "  | $VIRGL_ARGS"
-echo "  | $OPTSENV"
-echo "  | $ARGS"
-echo "  | $_additional_ld_lib_path"
+echo "  | ${VIRGL_ARGS[*]}"
+echo "  | ${OPTSENV[*]}"
+echo "  | ${CMD_ARGS[*]}"
+echo "  | $SOCKET_PATH"
 echo '`'
 echo
-#if [ $GPU -eq 1 ]; then
-#    virgl_test_server_android "$VIRGL_ARGS" &
-#fi
 
-
-
-if [ -z "$ARGS" ]; then
-    set -- "xfce4-session"
+if [ "${#CMD_ARGS[@]}" -eq 0 ]; then
+    env "${OPTSENV[@]}" xfce4-session
 else
-    # shellcheck disable=SC2086
-    env $OPTSENV jwm &
-    # shellcheck disable=SC2086
-    env $OPTSENV $ARGS
+    env "${OPTSENV[@]}" jwm &
+    env "${OPTSENV[@]}" "${CMD_ARGS[@]}"
 fi
 
-# env GALLIUM_DRIVER=virpipe DISPLAY=:1 xfce4-session
-# env GALLIUM_DRIVER=virpipe DISPLAY=:1 scrcpy --no-audio --display 5
 am start com.termux/com.termux.app.TermuxActivity
