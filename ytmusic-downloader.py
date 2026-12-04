@@ -2203,10 +2203,23 @@ def deep_merge(target: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]
     return target
 
 
+def _resolve_termux_cookie_opts(home: Path | None = None) -> dict[str, Any]:
+    base = home or Path.home()
+    config_home = (
+        Path(os.environ["XDG_CONFIG_HOME"])
+        if (home is None and os.environ.get("XDG_CONFIG_HOME"))
+        else (base / ".config")
+    )
+    firefox_dirs = (base / ".mozilla/firefox", config_home / "mozilla/firefox")
+    if any(next(p.glob("*/cookies.sqlite"), None) is not None for p in firefox_dirs):
+        return {"cookiesfrombrowser": ("firefox",)}
+    return {"cookiefile": str(base / ".config/yt-dlp/youtube.com_cookies.txt")}
+
+
 if IS_TERMUX:
     termux_opts = {
         "cachedir": str(Path.home() / ".config/yt-dlp/"),
-        "cookiefile": str(Path.home() / ".config/yt-dlp/youtube.com_cookies.txt"),
+        **_resolve_termux_cookie_opts(),
         "allowed_extractors": ["^([yY].*?)([tT]).*e?$"],
         "outtmpl": {
             "default": "/sdcard/Music/%(album|Unknown Album)s/%(track_number,playlist_index)02d %(title)s.%(ext)s"
