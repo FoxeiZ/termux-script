@@ -1456,6 +1456,16 @@ if TYPE_CHECKING:
         syncedLyrics: str
 
 
+_VARIANT_PATTERN = re.compile(
+    r"\b(instrumental|karaoke|off\s*vocal|live|acoustic|remix|tv\s*size|sped\s*up|slowed)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_variants(text: str) -> set[str]:
+    return {re.sub(r"\s+", " ", m.group(1).lower()) for m in _VARIANT_PATTERN.finditer(text)}
+
+
 class LrcLibPlugin(MetadataPluginBase):
     BASE_URL = "https://lrclib.net/api"
     HEADERS: ClassVar = {
@@ -1467,6 +1477,22 @@ class LrcLibPlugin(MetadataPluginBase):
         super().__init__(info, to_screen=to_screen)
         self._lyrics_data: LrcLibResponse | None = None
 
+    @staticmethod
+    def _has_synced(item: LrcLibResponse) -> bool:
+        return bool((item.get("syncedLyrics") or "").strip())
+
+    @staticmethod
+    def _has_plain(item: LrcLibResponse) -> bool:
+        return bool((item.get("plainLyrics") or "").strip())
+
+    @staticmethod
+    def _variants_compatible(expected_title: str, candidate_title: str) -> bool:
+        expected_variants = _extract_variants(expected_title)
+        candidate_variants = _extract_variants(candidate_title)
+        if not expected_variants:
+            return not candidate_variants
+        return expected_variants == candidate_variants
+
     def find_lyrics(
         self,
         *,
@@ -1476,11 +1502,18 @@ class LrcLibPlugin(MetadataPluginBase):
         album_name: str = "",
     ) -> LrcLibResponse | None:
         params = {
-            "q": q,
-            "track_name": track_name,
-            "artist_name": artist_name,
-            "album_name": album_name,
+            k: v
+            for k, v in {
+                "q": q,
+                "track_name": track_name,
+                "artist_name": artist_name,
+                "album_name": album_name,
+            }.items()
+            if v
         }
+        if not params:
+            return None
+
         try:
             response = self._make_request(self.BASE_URL + "/search", params=params)
             if response is None:
@@ -1489,17 +1522,27 @@ class LrcLibPlugin(MetadataPluginBase):
             if not isinstance(items, list):
                 return None
 
-            best_item = None
-            best_score = 0.0
+            best_item: LrcLibResponse | None = None
+            best_rank: tuple[int, float, float] | None = None
+            expected_title = self.title or track_name
+            expected_artist = artist_name or self.artist
 
             for item in items:
+                has_synced = self._has_synced(item)
+                has_plain = self._has_plain(item)
+                if not has_synced and not has_plain:
+                    continue
+
                 candidate_title = item.get("trackName") or item.get("track_name") or item.get("name") or ""
+                if not self._variants_compatible(expected_title, candidate_title):
+                    continue
+
                 candidate_artist = item.get("artistName") or item.get("artist_name") or ""
                 candidate_dur = float(item["duration"]) if item.get("duration") else None
 
                 passed, score, _ = TrackMatcher.evaluate_candidate(
-                    expected_title=track_name or self.title,
-                    expected_artist=artist_name or self.artist,
+                    expected_title=expected_title,
+                    expected_artist=expected_artist,
                     expected_duration=self.duration,
                     candidate_title=candidate_title,
                     candidate_artist=candidate_artist,
@@ -1507,8 +1550,18 @@ class LrcLibPlugin(MetadataPluginBase):
                     tags=self.tags,
                     extra_artist_hints=[self.uploader],
                 )
-                if passed and score > best_score:
-                    best_score = score
+                if not passed:
+                    continue
+
+                dur_diff = (
+                    abs(self.duration - candidate_dur)
+                    if (self.duration is not None and candidate_dur is not None)
+                    else 0.0
+                )
+                # prefer synced entries, then higher match score, then closest duration
+                rank = (1 if has_synced else 0, round(score, 3), -dur_diff)
+                if best_rank is None or rank > best_rank:
+                    best_rank = rank
                     best_item = item
 
             return best_item
@@ -1518,27 +1571,48 @@ class LrcLibPlugin(MetadataPluginBase):
 
     @property
     def lyrics_data(self) -> LrcLibResponse | None:
-        if self._lyrics_data is None:
-            cleaned_title = TrackMatcher.clean_title(self.title or "", self.artist or "")
-            self._lyrics_data = self.find_lyrics(
-                track_name=cleaned_title,
-                artist_name=self.artist or "",
-                album_name=self.album,
-            )
-            if self._lyrics_data is None:
-                self._lyrics_data = self.find_lyrics(
-                    q=f"{self.artist} {cleaned_title}".strip(),
-                )
+        if self._lyrics_data is not None:
+            return self._lyrics_data
 
+        cleaned_title = TrackMatcher.clean_title(self.title or "", self.artist or "")
+        artist = self.artist or ""
+        stages: list[dict[str, str]] = []
+        if cleaned_title and artist and self.album:
+            stages.append({"track_name": cleaned_title, "artist_name": artist, "album_name": self.album})
+        if cleaned_title and artist:
+            stages.append({"track_name": cleaned_title, "artist_name": artist})
+        combined = f"{artist} {cleaned_title}".strip()
+        if combined:
+            stages.append({"q": combined})
+        if cleaned_title and JP_CHAR_PATTERN.search(cleaned_title):
+            roman_title = _to_romaji(cleaned_title).strip()
+            if roman_title and roman_title.lower() != cleaned_title.lower():
+                if artist:
+                    stages.append({"track_name": roman_title, "artist_name": artist})
+                else:
+                    stages.append({"q": roman_title})
+
+        best_plain: LrcLibResponse | None = None
+        for params in stages:
+            candidate = self.find_lyrics(**params)
+            if not candidate:
+                continue
+            if self._has_synced(candidate):
+                self._lyrics_data = candidate
+                return self._lyrics_data
+            if best_plain is None and self._has_plain(candidate):
+                best_plain = candidate
+
+        self._lyrics_data = best_plain
         return self._lyrics_data
 
     def get_unsynced(self) -> str | None:
         if self.lyrics_data:
-            return self.lyrics_data.get("plainLyrics", None)
+            return self.lyrics_data.get("plainLyrics") or None
 
     def get_synced(self) -> str | None:
         if self.lyrics_data:
-            return self.lyrics_data.get("syncedLyrics", None)
+            return self.lyrics_data.get("syncedLyrics") or None
 
 
 @cache
