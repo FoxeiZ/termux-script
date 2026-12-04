@@ -463,7 +463,6 @@ def write_lyrics_sidecars(audio_path: Path, info: dict[str, Any], downloader: An
     is_synced = bool(info.get("_is_synced_lyrics", False))
     suffix = ".lrc" if is_synced else ".txt"
     written: list[Path] = []
-    base = audio_path.with_suffix("")
 
     pairs = [
         (info.get("_lyrics_original") or info.get("meta_lyrics"), suffix),
@@ -473,7 +472,7 @@ def write_lyrics_sidecars(audio_path: Path, info: dict[str, Any], downloader: An
     for content, ext in pairs:
         if not content:
             continue
-        target = base.with_suffix(ext)
+        target = audio_path.with_name(f"{audio_path.stem}{ext}")
         if not target.exists() or target.read_text(encoding="utf-8", errors="ignore") != content:
             target.write_text(content, encoding="utf-8")
             written.append(target)

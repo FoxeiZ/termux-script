@@ -1383,6 +1383,46 @@ class ShazamPlugin(MetadataPluginBase):
         self.to_screen("No matching track found on Shazam.")
         return None
 
+    @staticmethod
+    def _extract_ld_artist(raw_artist: Any) -> str:
+        if isinstance(raw_artist, str):
+            return raw_artist
+        if isinstance(raw_artist, dict):
+            return str(raw_artist.get("name") or "")
+        if isinstance(raw_artist, list):
+            parts = [ShazamPlugin._extract_ld_artist(item) for item in raw_artist]
+            return ", ".join(p for p in parts if p)
+        return ""
+
+    def _page_matches_track(self, html: str, expected_title: str, expected_artist: str) -> bool:
+        match = re.search(r'<script type="application/ld\+json">(.*?)</script>', html, re.DOTALL)
+        if not match:
+            return False
+        try:
+            data = json.loads(match.group(1).strip())
+        except (json.JSONDecodeError, TypeError):
+            return False
+        page_title = str(data.get("name") or "")
+        page_artist = self._extract_ld_artist(data.get("byArtist"))
+        if not page_title or not page_artist:
+            return False
+        passed, _, _ = TrackMatcher.evaluate_candidate(
+            expected_title=expected_title,
+            expected_artist=expected_artist,
+            expected_duration=None,
+            candidate_title=page_title,
+            candidate_artist=page_artist,
+            candidate_duration=None,
+            tags=self.tags,
+            extra_artist_hints=[self.uploader],
+        )
+        if not passed:
+            self.to_screen(
+                f"Shazam page mismatch for {expected_artist!r} - {expected_title!r}: "
+                f"got {page_artist!r} - {page_title!r}"
+            )
+        return passed
+
     def _get_page_data(self) -> tuple[str, bool] | None:
         song_attr = self._ensure_song_attributes()
         if not song_attr or not self._cached_track_id:
@@ -1401,6 +1441,13 @@ class ShazamPlugin(MetadataPluginBase):
         if song_page is None:
             self.to_screen("Failed to retrieve the song page content.")
             return None
+
+        expected_title = self.title or track_name
+        expected_artist = self.artist or song_attr.get("artistName", "")
+        if not self._page_matches_track(song_page.text, expected_title, expected_artist):
+            res = ("", False)
+            self._page_cache[track_id] = res
+            return res
 
         res = (song_page.text, has_lyrics)
         self._page_cache[track_id] = res
@@ -2123,7 +2170,7 @@ class SaveLyricsToFilePP(PostProcessor):
         else:
             lyrics = information.get("meta_lyrics") or information.get("_lyrics")
             if lyrics:
-                _filename = base.with_suffix(suffix)
+                _filename = base.with_name(f"{base.stem}{suffix}")
                 _filename.write_text(lyrics, encoding="utf-8")
                 self.to_screen(f"Saved lyrics to {_filename}")
 
@@ -2137,19 +2184,19 @@ class SaveLyricsToFilePP(PostProcessor):
     ) -> None:
         original = information.get("_lyrics_original") or information.get("meta_lyrics") or information.get("_lyrics")
         if original:
-            path = base.with_suffix(suffix)
+            path = base.with_name(f"{base.stem}{suffix}")
             path.write_text(original, encoding="utf-8")
             self.to_screen(f"Saved original lyrics to {path}")
 
         romaji = information.get("_lyrics_romaji")
         if romaji:
-            path = base.with_suffix(f".romaji{suffix}")
+            path = base.with_name(f"{base.stem}.romaji{suffix}")
             path.write_text(romaji, encoding="utf-8")
             self.to_screen(f"Saved romaji lyrics to {path}")
 
         translation = information.get("_lyrics_translation")
         if translation:
-            path = base.with_suffix(f".{TRANSLATION_LANG}{suffix}")
+            path = base.with_name(f"{base.stem}.{TRANSLATION_LANG}{suffix}")
             path.write_text(translation, encoding="utf-8")
             self.to_screen(f"Saved translated lyrics to {path}")
 
