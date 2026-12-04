@@ -123,9 +123,10 @@ class TrackMatcher:
     NOISE_PATTERNS: ClassVar[tuple[str, ...]] = (
         r"\[\s*(?:official\s+)?(?:music\s+)?(?:video|audio|mv|visualizer|lyric\s+video|audio\s+video|4k|hd|remastered)\s*\]",
         r"\(\s*(?:official\s+)?(?:music\s+)?(?:video|audio|mv|visualizer|lyric\s+video|audio\s+video|4k|hd|remastered)\s*\)",
-        r"【\s*(?:official\s+)?(?:music\s+)?(?:video|audio|mv|visualizer|lyric\s+video|オリジナル楽曲|オリジナル曲|オリジナル|歌ってみた)\s*】",
-        r"\[\s*(?:tv\s*size|short\s*ver\.?|full\s*ver\.?|cover)\s*\]",
-        r"\(\s*(?:tv\s*size|short\s*ver\.?|full\s*ver\.?|cover)\s*\)",
+        r"【[^】]*】",
+        r"\[\s*(?:tv\s*size|short\s*ver\.?|full\s*ver\.?|cover|original(?:\s+mix)?|club\s+mix|radio\s+(?:edit|mix)|extended\s+mix)\s*\]",
+        r"\(\s*(?:tv\s*size|short\s*ver\.?|full\s*ver\.?|cover|original(?:\s+mix)?|club\s+mix|radio\s+(?:edit|mix)|extended\s+mix)\s*\)",
+        r"\s+covered\s+by\s+.*$",
     )
     FEAT_PATTERN: ClassVar[re.Pattern[str]] = re.compile(r"\s*([(\[])(?:feat|ft)\.?\s+[^)\]]+([)\]])", re.IGNORECASE)
     JP_QUOTES_PATTERN: ClassVar[re.Pattern[str]] = re.compile(r"[「『]([^」』]+)[」』]")
@@ -1009,6 +1010,47 @@ def _format_lrc_time(time_raw: str | float | int) -> str:
         return "00:00.00"
 
 
+_JP_GENRE_MAP: dict[str, str] = {
+    "アニメ": "Anime",
+    "ミュージック": "Music",
+    "ポップ": "Pop",
+    "ロック": "Rock",
+    "ダンス": "Dance",
+    "エレクトロニック": "Electronic",
+    "オルタナティブ": "Alternative",
+    "ヒップホップ／ラップ": "Hip-Hop/Rap",
+    "ヒップホップ": "Hip-Hop",
+    "r&b／ソウル": "R&B/Soul",
+    "サウンドトラック": "Soundtrack",
+    "クラシック": "Classical",
+    "ジャズ": "Jazz",
+    "フォーク": "Folk",
+    "インディー・ポップ": "Indie Pop",
+    "シンガーソングライター": "Singer/Songwriter",
+    "カントリー": "Country",
+    "メタル": "Metal",
+    "パンク": "Punk",
+    "ブルース": "Blues",
+    "レゲエ": "Reggae",
+    "ボーカロイド": "Vocaloid",
+}
+
+
+def _normalize_genres(genres: Sequence[str]) -> tuple[str | None, list[str]]:
+    normalized: list[str] = []
+    for raw in genres:
+        g = raw.strip()
+        if not g:
+            continue
+        mapped = _JP_GENRE_MAP.get(g.lower(), _JP_GENRE_MAP.get(g, g))
+        if mapped not in normalized:
+            normalized.append(mapped)
+    if not normalized:
+        return None, []
+    specific = next((g for g in normalized if g != "Music"), None)
+    return (specific or normalized[0]), normalized
+
+
 class ShazamPlugin(MetadataPluginBase):
     name: str = "shazam"
     cache: tuple[str, bool] | None = None
@@ -1267,12 +1309,63 @@ class ShazamPlugin(MetadataPluginBase):
             return "", False
         return self.cache
 
+    def _search_itunes(self, query: str) -> ShazamSongAttributes | None:
+        best_item: dict[str, Any] | None = None
+        best_score = 0.0
+        for country in ("gb", "us", "jp"):
+            resp = self._make_request(
+                "https://itunes.apple.com/search",
+                params={"term": query, "media": "music", "entity": "song", "country": country, "limit": 5},
+            )
+            if resp is None:
+                continue
+            try:
+                results = resp.json().get("results", [])
+            except (ValueError, TypeError) as e:
+                self.to_screen(f"iTunes search parse error: {e}")
+                continue
+            for item in results:
+                c_title = item.get("trackName") or ""
+                c_artist = item.get("artistName") or ""
+                dur_ms = item.get("trackTimeMillis")
+                c_dur = (dur_ms / 1000.0) if dur_ms else None
+                passed, score, _ = TrackMatcher.evaluate_candidate(
+                    expected_title=self.title,
+                    expected_artist=self.artist,
+                    expected_duration=self.duration,
+                    candidate_title=c_title,
+                    candidate_artist=c_artist,
+                    candidate_duration=c_dur,
+                    tags=self.tags,
+                    extra_artist_hints=[self.uploader],
+                )
+                if passed and score > best_score:
+                    best_score = score
+                    best_item = item
+            if best_item:
+                break
+
+        if not best_item:
+            return None
+
+        genre = best_item.get("primaryGenreName")
+        return cast(
+            "ShazamSongAttributes",
+            {
+                "name": best_item.get("trackName") or "",
+                "artistName": best_item.get("artistName") or "",
+                "albumName": best_item.get("collectionName") or "",
+                "genreNames": [genre] if genre else [],
+                "releaseDate": best_item.get("releaseDate") or "",
+            },
+        )
+
     def _ensure_song_attributes(self) -> ShazamSongAttributes | None:
         if self._cached_song_attr:
             return self._cached_song_attr
 
         query = f"{self.artist} {clean_title(self.title)}" if self.artist else clean_title(self.title)
-        for language in ["GB", "JP"]:
+        for language in ["GB", "US", "JP"]:
             try:
                 matched_song = self._search_song(query, language)
                 if matched_song:
@@ -1281,6 +1374,11 @@ class ShazamPlugin(MetadataPluginBase):
                     return self._cached_song_attr
             except ValueError:
                 continue
+
+        itunes_attr = self._search_itunes(query)
+        if itunes_attr:
+            self._cached_song_attr = itunes_attr
+            return self._cached_song_attr
 
         self.to_screen("No matching track found on Shazam.")
         return None
@@ -1328,8 +1426,10 @@ class ShazamPlugin(MetadataPluginBase):
         if "albumName" in song_attr:
             enriched["album"] = clean_album_name(song_attr["albumName"])
         if song_attr.get("genreNames"):
-            enriched["genres"] = song_attr["genreNames"]
-            enriched["genre"] = song_attr["genreNames"][0]
+            primary_genre, normalized_genres = _normalize_genres(song_attr["genreNames"])
+            if primary_genre:
+                enriched["genres"] = normalized_genres
+                enriched["genre"] = primary_genre
         if "isrc" in song_attr:
             enriched["isrc"] = song_attr["isrc"] or ""
 
@@ -1694,7 +1794,8 @@ class ExtraMetadataPP(PostProcessor):
                 self.to_screen("Release year not found from the album. Too bad...")
 
         plugins: Sequence[MetadataPluginBase] = [
-            MusixMatchPlugin(information, to_screen=self.to_screen),
+            # disabled: apic-desktop returns stale fallback 'Drake - NOKIA'
+            # MusixMatchPlugin(information, to_screen=self.to_screen),
             ShazamPlugin(information, to_screen=self.to_screen),
         ]
         for plugin in plugins:
@@ -1705,6 +1806,9 @@ class ExtraMetadataPP(PostProcessor):
                     update_enriched_metadata(information, enriched)
             except Exception as e:
                 self.to_screen(f"Failed to enrich track metadata from {plugin.__class__.__name__}: {e}")
+
+        if not information.get("meta_genre") and not information.get("genre"):
+            information["meta_genre"] = "Unknown Genre"
 
         if not information.get("album"):
             fallback_album = information.get("playlist_title") or "Unknown Album"
@@ -1985,6 +2089,10 @@ ytdl_opts = {
         "default": "Album/%(album|Unknown Album)s/%(track_number,playlist_index)02d %(title)s.%(ext)s",
         "pl_thumbnail": "",
     },
+    "overwrites": False,
+    "continuedl": True,
+    "nopart": False,
+    "download_archive": str(Path.home() / ".config/yt-dlp/ytmusic-archive.txt"),
     "allowed_extractors": [r"^[yY].*[tT].*e?$"],
     "postprocessors": [
         {
@@ -2029,11 +2137,6 @@ ytdl_opts = {
                 ),
                 (
                     MetadataParserPP.interpretter,
-                    "%(genre|Unknown Genre)s",
-                    "%(genre)s",
-                ),
-                (
-                    MetadataParserPP.interpretter,
                     "description",
                     "(?P<meta_date>(?<=Released on: )\\d{4})",
                 ),
@@ -2053,7 +2156,7 @@ ytdl_opts = {
         },
         {
             "key": "FFmpegExtractAudio",
-            "nopostoverwrites": False,
+            "nopostoverwrites": True,
             "preferredcodec": "best",
             "preferredquality": "5",
         },
@@ -2108,7 +2211,6 @@ if IS_TERMUX:
         "outtmpl": {
             "default": "/sdcard/Music/%(album|Unknown Album)s/%(track_number,playlist_index)02d %(title)s.%(ext)s"
         },
-        "overwrites": False,
     }
     deep_merge(ytdl_opts, termux_opts)
     # ytdl_opts["extractor_args"]["youtube"]["getpot_bgutil_script"] = (
@@ -2149,6 +2251,52 @@ elif os.name == "nt":
     deep_merge(ytdl_opts, win_opts)
 
 
+_CONVERTED_AUDIO_EXTS = (".opus", ".m4a", ".mp3", ".ogg", ".flac", ".aac", ".wav", ".alac")
+
+
+class _YTMusicDL(yt_dlp.YoutubeDL):
+    def existing_file(self, filepaths: Any, *, default_overwrite: bool = True) -> str | None:
+        if default_overwrite or self.params.get("overwrites", default_overwrite):
+            return super().existing_file(filepaths, default_overwrite=default_overwrite)
+
+        expanded: list[str] = []
+        seen: set[str] = set()
+        for raw in filepaths:
+            path_str = os.fspath(raw)
+            candidates = [path_str]
+            p = Path(path_str)
+            if p.suffix:
+                candidates.extend(str(p.with_suffix(ext)) for ext in _CONVERTED_AUDIO_EXTS)
+            for cand in candidates:
+                if cand not in seen:
+                    seen.add(cand)
+                    expanded.append(cand)
+        return super().existing_file(expanded, default_overwrite=default_overwrite)
+
+    def post_process(
+        self,
+        filename: str,
+        info: Any,
+        files_to_move: dict[str, Any] | None = None,
+    ) -> Any:
+        file_path = Path(filename)
+        if (
+            not info.get("__real_download")
+            and not self.params.get("overwrites", False)
+            and file_path.exists()
+            and file_path.suffix.lower() in _CONVERTED_AUDIO_EXTS
+        ):
+            for tmp_file in files_to_move or {}:
+                with contextlib.suppress(OSError):
+                    tmp_path = Path(tmp_file)
+                    if tmp_file != filename and tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+            info["filepath"] = filename
+            info["__files_to_move"] = {}
+            return info
+        return super().post_process(filename, info, files_to_move)
+
+
 def _clone_opts(value: Any) -> Any:
     if isinstance(value, dict):
         return {k: _clone_opts(v) for k, v in value.items()}
@@ -2162,8 +2310,12 @@ def download(url: str, extra_options: dict[str, Any] | None = None):
     if extra_options:
         deep_merge(options, extra_options)
 
-    with yt_dlp.YoutubeDL(options) as ydl:
-        ydl.add_post_processor(ExtraMetadataPP(), when="pre_process")
+    archive_path = options.get("download_archive")
+    if isinstance(archive_path, (str, os.PathLike)):
+        Path(archive_path).parent.mkdir(parents=True, exist_ok=True)
+
+    with _YTMusicDL(options) as ydl:
+        ydl.add_post_processor(ExtraMetadataPP(ydl), when="pre_process")
         ydl.add_post_processor(EmbedLyricsMetadataPP(ydl), when="pre_process")
         ydl.add_post_processor(SaveLyricsToFilePP(ydl), when="after_move")
         ydl.download([url])
