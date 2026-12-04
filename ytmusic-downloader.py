@@ -31,7 +31,9 @@ from yt_dlp.postprocessor.common import PostProcessor
 from yt_dlp.postprocessor.metadataparser import MetadataParserPP
 
 IS_TERMUX = (
-    "com.termux" in os.environ.get("SHELL", "") or os.environ.get("PREFIX", "") == "/data/data/com.termux/files/usr"
+    "com.termux" in os.environ.get("SHELL", "")
+    or os.environ.get("PREFIX", "") == "/data/data/com.termux/files/usr"
+    or "com.termux" in sys.executable
 )
 
 ###  _____              __ _
@@ -445,11 +447,11 @@ if IS_TERMUX:
 
         options = {
             "--action": action,
-            "--button1-text": button1,
+            "--button1": button1,
             "--button1-action": button1_action,
-            "--button2-text": button2,
+            "--button2": button2,
             "--button2-action": button2_action,
-            "--button3-text": button3,
+            "--button3": button3,
             "--button3-action": button3_action,
             "--channel": channel,
             "--group": group,
@@ -470,13 +472,16 @@ if IS_TERMUX:
                 cmd.extend([key, str(value)])
 
         try:
-            subprocess.run(
+            proc = subprocess.run(
                 cmd,
                 check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
                 timeout=timeout,
             )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "").strip()
+                print(f"Error sending notification (exit {proc.returncode}): {err}")
 
         except Exception as e:
             print(f"Error sending notification: {e}")
@@ -2541,7 +2546,7 @@ class DownloadProgressNotifier:
             on_going=False,
             alert_once=True,
             button1="OK",
-            button1_action=f"termux-notification-remove --id {self.notification_id}",
+            button1_action=f"termux-notification-remove {self.notification_id}",
         )
 
 
