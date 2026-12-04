@@ -15,6 +15,7 @@ import threading
 import time
 import traceback
 import urllib.parse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from functools import cache
@@ -430,7 +431,7 @@ if IS_TERMUX:
         sound: bool = False,
         vibrate: bool = False,
         type: Literal["default", "media"] = "default",
-        timeout: float | None = None,
+        timeout: float | None = 5.0,
     ):
         cmd = ["termux-notification", "--title", title, "--content", content]
 
@@ -2390,8 +2391,171 @@ elif os.name == "nt":
 
 _CONVERTED_AUDIO_EXTS = (".opus", ".m4a", ".mp3", ".ogg", ".flac", ".aac", ".wav", ".alac")
 
+_POSTPROCESSOR_LABELS = {
+    "ExtraMetadata": "Fetching metadata...",
+    "EmbedLyricsMetadata": "Fetching lyrics...",
+    "FFmpegExtractAudio": "Converting audio...",
+    "EmbedThumbnail": "Embedding cover...",
+    "FFmpegMetadata": "Writing tags...",
+    "SaveLyricsToFile": "Saving lyrics...",
+}
+
+
+class DownloadProgressNotifier:
+    """Tracks yt-dlp download and post-processing progress via Termux notifications."""
+
+    def __init__(self, *, enabled: bool = IS_TERMUX, min_interval: float = 2.0, history_size: int = 5) -> None:
+        self.enabled = enabled
+        self.min_interval = min_interval
+        self.notification_id = f"ytmusic_dl_{os.getpid()}"
+        self.downloaded = 0
+        self.skipped = 0
+        self.errors = 0
+        self._last_update = 0.0
+        self._finished_keys: set[str] = set()
+        self._skipped_keys: set[str] = set()
+        self._error_keys: set[str] = set()
+        self._history: deque[str] = deque(maxlen=history_size)
+
+    @staticmethod
+    def _track_key(info: dict[str, Any]) -> str:
+        track_id = info.get("id") or info.get("webpage_url") or info.get("filepath") or info.get("title")
+        return str(track_id or "")
+
+    @staticmethod
+    def _format_track_label(info: dict[str, Any]) -> str:
+        title = str(info.get("title") or info.get("track") or "Unknown track").strip()
+        index = info.get("playlist_index")
+        total = info.get("n_entries") or info.get("playlist_count")
+        if index and total:
+            return f"[{index}/{total}] {title}"
+        if index:
+            return f"[{index}] {title}"
+        return title
+
+    def _append_history(self, prefix: str, label: str, *, suffix: str = "") -> None:
+        entry = f"{prefix} {label}{suffix}"
+        if len(entry) > 52:
+            entry = f"{entry[:49]}..."
+        self._history.appendleft(entry)
+
+    def _format_body(self, headline: str) -> str:
+        if not self._history:
+            return headline
+        return "\n".join([headline, *self._history])
+
+    def _send_ongoing(self, current_line: str, *, title: str = "YouTube Music", force: bool = False) -> None:
+        if not self.enabled:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_update) < self.min_interval:
+            return
+        self._last_update = now
+        notify(
+            title=title,
+            content=self._format_body(current_line),
+            id=self.notification_id,
+            on_going=True,
+            alert_once=True,
+            button1="Cancel",
+            button1_action=f"kill -INT {os.getpid()}",
+        )
+
+    def start(self) -> None:
+        self._send_ongoing("Starting download...", force=True)
+
+    def record_skip(self, info: dict[str, Any]) -> None:
+        key = self._track_key(info)
+        if key and key in self._skipped_keys:
+            return
+        if key:
+            self._skipped_keys.add(key)
+        self.skipped += 1
+        label = self._format_track_label(info)
+        self._append_history("-", label, suffix=" (skipped)")
+        self._send_ongoing(f"{label} — Skipped (already exists)")
+
+    def progress_hook(self, status_dict: dict[str, Any]) -> None:
+        info = status_dict.get("info_dict") or {}
+        label = self._format_track_label(info)
+        status = status_dict.get("status")
+        key = self._track_key(info)
+
+        if status == "downloading":
+            total = status_dict.get("total_bytes") or status_dict.get("total_bytes_estimate")
+            downloaded_bytes = status_dict.get("downloaded_bytes") or 0
+            if total and total > 0:
+                pct = min(100, int(downloaded_bytes * 100 / total))
+                self._send_ongoing(f"{label} — Downloading {pct}%")
+            else:
+                self._send_ongoing(f"{label} — Downloading...")
+        elif status == "finished":
+            if key and key not in self._finished_keys:
+                self._finished_keys.add(key)
+                self.downloaded += 1
+                self._append_history("+", label)
+            elif not key:
+                self.downloaded += 1
+                self._append_history("+", label)
+            self._send_ongoing(f"{label} — Processing...", force=True)
+        elif status == "error":
+            if key and key not in self._error_keys:
+                self._error_keys.add(key)
+                self.errors += 1
+                self._append_history("!", label, suffix=" (error)")
+            elif not key:
+                self.errors += 1
+                self._append_history("!", label, suffix=" (error)")
+            self._send_ongoing(f"{label} — Download error", force=True)
+
+    def postprocessor_hook(self, status_dict: dict[str, Any]) -> None:
+        if status_dict.get("status") != "started":
+            return
+        info = status_dict.get("info_dict") or {}
+        label = self._format_track_label(info)
+        pp_name = str(status_dict.get("postprocessor") or "")
+        stage = _POSTPROCESSOR_LABELS.get(pp_name, f"{pp_name}..." if pp_name else "Processing...")
+        self._send_ongoing(f"{label} — {stage}")
+
+    def finish(self, *, cancelled: bool = False, error: BaseException | None = None) -> None:
+        summary = f"Downloaded: {self.downloaded} | Skipped: {self.skipped} | Errors: {self.errors}"
+        if cancelled:
+            title = "Download Cancelled"
+            content = self._format_body(summary)
+        elif error is not None:
+            title = error.__class__.__name__
+            content = self._format_body(f"{error}\n{summary}")
+        else:
+            if not self.enabled:
+                return
+            title = "Download Complete"
+            content = self._format_body(summary)
+
+        if not self.enabled and error is None and not cancelled:
+            return
+
+        notify(
+            title=title,
+            content=content,
+            id=self.notification_id,
+            on_going=False,
+            alert_once=True,
+            button1="OK",
+            button1_action=f"termux-notification-remove --id {self.notification_id}",
+        )
+
 
 class _YTMusicDL(yt_dlp.YoutubeDL):
+    def __init__(self, params: Any = None, auto_init: bool = True) -> None:
+        super().__init__(params, auto_init=auto_init)
+        self._progress_notifier: DownloadProgressNotifier | None = None
+
+    def in_download_archive(self, info_dict: Any) -> bool:
+        in_archive = super().in_download_archive(info_dict)
+        if in_archive and self._progress_notifier is not None and isinstance(info_dict, dict):
+            self._progress_notifier.record_skip(info_dict)
+        return in_archive
+
     def existing_file(self, filepaths: Any, *, default_overwrite: bool = True) -> str | None:
         if default_overwrite or self.params.get("overwrites", default_overwrite):
             return super().existing_file(filepaths, default_overwrite=default_overwrite)
@@ -2423,6 +2587,8 @@ class _YTMusicDL(yt_dlp.YoutubeDL):
             and file_path.exists()
             and file_path.suffix.lower() in _CONVERTED_AUDIO_EXTS
         ):
+            if self._progress_notifier is not None and isinstance(info, dict):
+                self._progress_notifier.record_skip(info)
             for tmp_file in files_to_move or {}:
                 with contextlib.suppress(OSError):
                     tmp_path = Path(tmp_file)
@@ -2443,19 +2609,34 @@ def _clone_opts(value: Any) -> Any:
 
 
 def download(url: str, extra_options: dict[str, Any] | None = None):
-    options = _clone_opts(ytdl_opts)
-    if extra_options:
-        deep_merge(options, extra_options)
+    notifier = DownloadProgressNotifier()
+    notifier.start()
 
-    archive_path = options.get("download_archive")
-    if isinstance(archive_path, (str, os.PathLike)):
-        Path(archive_path).parent.mkdir(parents=True, exist_ok=True)
+    try:
+        options = _clone_opts(ytdl_opts)
+        if extra_options:
+            deep_merge(options, extra_options)
 
-    with _YTMusicDL(options) as ydl:
-        ydl.add_post_processor(ExtraMetadataPP(ydl), when="pre_process")
-        ydl.add_post_processor(EmbedLyricsMetadataPP(ydl), when="pre_process")
-        ydl.add_post_processor(SaveLyricsToFilePP(ydl), when="after_move")
-        ydl.download([url])
+        archive_path = options.get("download_archive")
+        if isinstance(archive_path, (str, os.PathLike)):
+            Path(archive_path).parent.mkdir(parents=True, exist_ok=True)
+
+        with _YTMusicDL(options) as ydl:
+            ydl._progress_notifier = notifier
+            ydl.add_progress_hook(notifier.progress_hook)
+            ydl.add_postprocessor_hook(notifier.postprocessor_hook)
+            ydl.add_post_processor(ExtraMetadataPP(ydl), when="pre_process")
+            ydl.add_post_processor(EmbedLyricsMetadataPP(ydl), when="pre_process")
+            ydl.add_post_processor(SaveLyricsToFilePP(ydl), when="after_move")
+            ydl.download([url])
+    except KeyboardInterrupt:
+        notifier.finish(cancelled=True)
+        raise
+    except Exception as e:
+        notifier.finish(error=e)
+        raise
+    else:
+        notifier.finish()
 
 
 def main(url: str | None = None):
@@ -2465,18 +2646,7 @@ def main(url: str | None = None):
             return
         url = sys.argv[1]
 
-    try:
-        download(url)
-    except Exception as e:
-        notify(
-            title=e.__class__.__name__,
-            content=str(e),
-            id="download_error",
-            # action="termux-open-url",
-            button1="OK",
-            button1_action="termux-notification-remove --id download_error",
-        )
-        raise
+    download(url)
 
 
 if __name__ == "__main__":
