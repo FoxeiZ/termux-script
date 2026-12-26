@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+import httpx
 import psutil
 from dotenv import find_dotenv, load_dotenv
 
@@ -41,13 +42,15 @@ def sizeof_fmt(num: float, suffix: str = "B"):
 
 class SystemMonitorPlugin(IntervalPlugin):
     BATT_PATH = "/sys/class/power_supply/battery"
+    STATE_FILE = Path(__file__).resolve().parent / ".system_monitor_message_id"
     interval = 10
 
     if TYPE_CHECKING:
         _first_run: bool
         _file_cache: dict[str, TextIO]
+        _state_file: Path
 
-    def __init__(self, config: IntervalConfigLoader[IntervalConfigT]) -> None:
+    def __init__(self, config: IntervalConfigLoader[IntervalConfigT], state_file: Path | None = None) -> None:
         try:
             os.lstat("/proc/stat")
         except PermissionError:
@@ -55,8 +58,66 @@ class SystemMonitorPlugin(IntervalPlugin):
 
         super().__init__(config)
 
-        self._first_run = True
         self._file_cache = {}
+        self._state_file = state_file if state_file is not None else self.STATE_FILE
+        saved_message_id = self._load_message_id()
+        if self.notifier is not None and saved_message_id:
+            self.notifier.message_id = saved_message_id
+            self._first_run = False
+        else:
+            self._first_run = True
+
+    def _load_message_id(self) -> str | None:
+        try:
+            if not self._state_file.exists():
+                return None
+            value = self._state_file.read_text(encoding="utf-8").strip()
+            return value or None
+        except OSError as exc:
+            self.logger.warning("failed to read state file %s: %s", self._state_file, exc)
+            return None
+
+    def _save_message_id(self, message_id: str | None) -> None:
+        try:
+            if message_id:
+                self._state_file.write_text(message_id, encoding="utf-8")
+            elif self._state_file.exists():
+                self._state_file.unlink()
+        except OSError as exc:
+            self.logger.warning("failed to update state file %s: %s", self._state_file, exc)
+
+    async def _publish_payload(self, payload: WebhookPayload) -> None:
+        if self.notifier is None:
+            return
+
+        if self._first_run or not self.notifier.message_id:
+            try:
+                await self.notifier.send_webhook(payload=payload, wait=True)
+            except (httpx.HTTPError, TimeoutError) as exc:
+                self.logger.warning("failed to send system monitor message: %s", str(exc) or type(exc).__name__)
+                return
+
+            if self.notifier.message_id:
+                self._save_message_id(self.notifier.message_id)
+                self._first_run = False
+            return
+
+        try:
+            await self.notifier.edit_webhook(payload=payload)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                self.logger.warning("tracked discord message %s missing, resetting state", self.notifier.message_id)
+                self.notifier.message_id = None
+                self._save_message_id(None)
+                self._first_run = True
+                return
+            self.logger.warning(
+                "failed to edit system monitor message (status %s): %s",
+                exc.response.status_code,
+                str(exc) or type(exc).__name__,
+            )
+        except (httpx.RequestError, TimeoutError) as exc:
+            self.logger.warning("failed to edit system monitor message: %s", str(exc) or type(exc).__name__)
 
     def get_uptime(self) -> str:
         return str(
@@ -189,15 +250,7 @@ class SystemMonitorPlugin(IntervalPlugin):
             ],
         }
 
-        if self.notifier is None:
-            return
-
-        if self._first_run:
-            await self.notifier.send_webhook(payload=payload, wait=True)
-            self._first_run = False
-            return
-
-        await self.notifier.edit_webhook(payload=payload)
+        await self._publish_payload(payload)
 
     @log_function_call
     def on_stop(self) -> None:

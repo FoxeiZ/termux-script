@@ -11,3 +11,4 @@ detracked/
 Album/
 .env
 *.session
+.system_monitor_message_id

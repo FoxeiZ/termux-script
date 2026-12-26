@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypedDict, override
 
+import httpx
 import psutil
 from dotenv import find_dotenv, load_dotenv
 
@@ -30,6 +31,7 @@ class InterfaceMonitorConfigData(IntervalConfigT):
     REBOOT: bool
     REBOOT_THRESHOLD: int
     HOTSPOT: bool
+    FAILURE_THRESHOLD: int
 
 
 class InterfaceMonitorConfig(IntervalConfigLoader[InterfaceMonitorConfigData]):
@@ -46,6 +48,7 @@ class InterfaceMonitorConfig(IntervalConfigLoader[InterfaceMonitorConfigData]):
                 "REBOOT": False,
                 "REBOOT_THRESHOLD": 1800,
                 "HOTSPOT": False,
+                "FAILURE_THRESHOLD": 3,
             }
         )
         return defaults
@@ -55,6 +58,8 @@ class InterfaceMonitorConfig(IntervalConfigLoader[InterfaceMonitorConfigData]):
         super().on_init()
         if self.reboot_threshold <= 0:
             raise ValueError("REBOOT_THRESHOLD must be a positive integer")
+        if self.failure_threshold <= 0:
+            raise ValueError("FAILURE_THRESHOLD must be a positive integer")
 
     @override
     def on_add_arguments(self, parser: argparse.ArgumentParser) -> None:
@@ -77,6 +82,13 @@ class InterfaceMonitorConfig(IntervalConfigLoader[InterfaceMonitorConfigData]):
             dest="HOTSPOT",
             help="Enable automatic WiFi hotspot when network is lost",
         )
+        parser.add_argument(
+            "--failure-threshold",
+            type=int,
+            default=3,
+            dest="FAILURE_THRESHOLD",
+            help="Consecutive failed checks required before declaring network loss (default: 3)",
+        )
 
     @property
     def reboot(self) -> bool:
@@ -89,6 +101,10 @@ class InterfaceMonitorConfig(IntervalConfigLoader[InterfaceMonitorConfigData]):
     @property
     def hotspot(self) -> bool:
         return self.str_to_bool(self._config["HOTSPOT"])
+
+    @property
+    def failure_threshold(self) -> int:
+        return int(self._config["FAILURE_THRESHOLD"])
 
 
 class InterfaceInfo(TypedDict):
@@ -107,7 +123,8 @@ class InterfaceMonitorPlugin(IntervalPlugin):
         _previous_state: StateInfo
         _last_reported_connectivity: bool | None
 
-    exclude_interfaces: ClassVar[list[str]] = ["dummy0", "lo", "r_rmnet_data0", "rmnet_data0", "rmnet_ipa0"]
+    # wlan1 is the softap interface toggled by start_wifi_hotspot
+    exclude_interfaces: ClassVar[list[str]] = ["dummy0", "lo", "r_rmnet_data0", "rmnet_data0", "rmnet_ipa0", "wlan1"]
 
     def __init__(self, config: InterfaceMonitorConfig) -> None:
         super().__init__(config)
@@ -118,12 +135,14 @@ class InterfaceMonitorPlugin(IntervalPlugin):
         self.reboot_enabled = config.reboot
         self.reboot_threshold = config.reboot_threshold
         self.hotspot_enabled = config.hotspot
+        self.failure_threshold = config.failure_threshold
 
         self._previous_state = {}
         self._lost_network_since: datetime.datetime | None = None
         self._hotspot_started: bool = False
         self._last_reported_connectivity: bool | None = None
         self._pending_interface_update: bool = True
+        self._consecutive_failures: int = 0
 
     def compare_states(
         self,
@@ -247,25 +266,24 @@ class InterfaceMonitorPlugin(IntervalPlugin):
 
     async def has_internet_dns(
         self,
-        host: str = "discord.com",
-        timeout: float = 3.0,
+        hosts: tuple[str, ...] = ("discord.com", "one.one.one.one"),
+        timeout: float = 5.0,
     ) -> bool:
         loop = asyncio.get_running_loop()
-        try:
-            await asyncio.wait_for(
-                loop.getaddrinfo(host, 443, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM),
-                timeout=timeout,
-            )
-            return True
-        except TimeoutError:
-            self.logger.warning("dns reachability check timed out for host %s", host)
-            return False
-        except socket.gaierror as exc:
-            self.logger.warning("dns reachability check failed for host %s: %s", host, exc)
-            return False
-        except OSError as exc:
-            self.logger.warning("dns reachability check failed with OS error for host %s: %s", host, exc)
-            return False
+        for host in hosts:
+            try:
+                await asyncio.wait_for(
+                    loop.getaddrinfo(host, 443, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM),
+                    timeout=timeout,
+                )
+                return True
+            except TimeoutError:
+                self.logger.warning("dns reachability check timed out for host %s", host)
+            except socket.gaierror as exc:
+                self.logger.warning("dns reachability check failed for host %s: %s", host, exc)
+            except OSError as exc:
+                self.logger.warning("dns reachability check failed with OS error for host %s: %s", host, exc)
+        return False
 
     async def perform_reboot(self) -> None:
         reboot_script = Path(__file__).parent.parent / "reboot.sh"
@@ -358,82 +376,120 @@ class InterfaceMonitorPlugin(IntervalPlugin):
         except Exception as e:
             self.logger.error("unexpected error stopping hotspot: %s", e)
 
-    async def start(self) -> None:
-        current_state = self.collect_network_interfaces()
+    async def _send_restored_alert(self, lost_since: datetime.datetime) -> None:
+        if self.notifier is None:
+            return
+        try:
+            await self.notifier.send_webhook(
+                {
+                    "username": self.name,
+                    "avatar_url": self.avatar_url,
+                    "embeds": [
+                        {
+                            "title": "Network connection restored",
+                            "color": 2302945,
+                            "fields": [
+                                {
+                                    "name": "Network connection restored",
+                                    "value": f"Network connection restored after {datetime.datetime.now(datetime.UTC) - lost_since}.",
+                                    "inline": False,
+                                }
+                            ],
+                            "footer": {
+                                "text": f"Lost network since {lost_since.strftime('%Y-%m-%d %H:%M:%S')}",
+                            },
+                        }
+                    ],
+                }
+            )
+        except (httpx.HTTPError, TimeoutError) as exc:
+            self.logger.warning("failed to send restored alert to Discord: %s", str(exc) or type(exc).__name__)
+
+    async def _send_interface_update(self, current_state: StateInfo, *, restored: bool) -> bool:
+        if self.notifier is None:
+            return True
+        embeds = self.build_embeds(current_state)
+        try:
+            await self.notifier.send_webhook(
+                {
+                    "username": self.name,
+                    "avatar_url": self.avatar_url,
+                    "content": "## Network interface information" + (" (restored)" if restored else ""),
+                    "embeds": embeds,
+                }
+            )
+        except (httpx.HTTPError, TimeoutError) as exc:
+            self.logger.warning("failed to send interface update to Discord: %s", str(exc) or type(exc).__name__)
+            return False
+        self.logger.info("sent interface update to Discord")
+        return True
+
+    async def _handle_network_loss(self, current_state: StateInfo, has_connectivity: bool, dns_reachable: bool) -> None:
+        self._consecutive_failures += 1
+        if self._lost_network_since is None and self._consecutive_failures < self.failure_threshold:
+            self.logger.warning(
+                "transient network check failure (%d/%d, interface=%s, dns=%s)",
+                self._consecutive_failures,
+                self.failure_threshold,
+                has_connectivity,
+                dns_reachable,
+            )
+            return
+
         changes = self.compare_states(self._previous_state, current_state)
         if changes:
             self._pending_interface_update = True
             self._previous_state = current_state
 
+        if changes or self._lost_network_since is None:
+            self.logger.warning(
+                "network unavailable (interface=%s, dns=%s, failures=%d), assuming no network",
+                has_connectivity,
+                dns_reachable,
+                self._consecutive_failures,
+            )
+
+        if not self._lost_network_since:
+            self._lost_network_since = datetime.datetime.now(datetime.UTC)
+            if self.hotspot_enabled:
+                await self.start_wifi_hotspot()
+
+        if self._lost_network_since and self.reboot_enabled:
+            time_since_lost = datetime.datetime.now(datetime.UTC) - self._lost_network_since
+            if time_since_lost.total_seconds() > self.reboot_threshold:
+                await self.perform_reboot()
+
+    async def start(self) -> None:
+        current_state = self.collect_network_interfaces()
         has_connectivity = self.has_connectivity_interface(current_state)
-        dns_reachable = await self.has_internet_dns()
+        dns_reachable = await self.has_internet_dns() if has_connectivity else False
         has_internet_access = has_connectivity and dns_reachable
 
         if self._last_reported_connectivity is None or self._last_reported_connectivity != has_internet_access:
             self._last_reported_connectivity = has_internet_access
 
         if not has_internet_access:
-            if changes or self._lost_network_since is None:
-                self.logger.warning(
-                    "network unavailable (interface=%s, dns=%s), assuming no network",
-                    has_connectivity,
-                    dns_reachable,
-                )
-
-            if not self._lost_network_since:
-                self._lost_network_since = datetime.datetime.now(datetime.UTC)
-                if self.hotspot_enabled:
-                    await self.start_wifi_hotspot()
-
-            if self._lost_network_since and self.reboot_enabled:
-                time_since_lost = datetime.datetime.now(datetime.UTC) - self._lost_network_since
-                if time_since_lost.total_seconds() > self.reboot_threshold:
-                    await self.perform_reboot()
+            await self._handle_network_loss(current_state, has_connectivity, dns_reachable)
             return
 
-        if self._lost_network_since:
-            if self.notifier is not None:
-                await self.notifier.send_webhook(
-                    {
-                        "username": self.name,
-                        "avatar_url": self.avatar_url,
-                        "embeds": [
-                            {
-                                "title": "Network connection restored",
-                                "color": 2302945,
-                                "fields": [
-                                    {
-                                        "name": "Network connection restored",
-                                        "value": f"Network connection restored after {datetime.datetime.now(datetime.UTC) - self._lost_network_since}.",
-                                        "inline": False,
-                                    }
-                                ],
-                                "footer": {
-                                    "text": f"Lost network since {self._lost_network_since.strftime('%Y-%m-%d %H:%M:%S')}",
-                                },
-                            }
-                        ],
-                    }
-                )
+        self._consecutive_failures = 0
+
+        if self._lost_network_since is not None:
+            lost_since = self._lost_network_since
             self._lost_network_since = None
             if self.hotspot_enabled:
                 await self.stop_wifi_hotspot()
-
-            # force sending of the current state since internet is fully back
+                # re-collect after tearing down softap so wlan1 never leaks into state diff
+                current_state = self.collect_network_interfaces()
+            await self._send_restored_alert(lost_since)
             self._pending_interface_update = True
 
-        if self._pending_interface_update:
-            embeds = self.build_embeds(current_state)
-            if self.notifier is not None:
-                await self.notifier.send_webhook(
-                    {
-                        "username": self.name,
-                        "avatar_url": self.avatar_url,
-                        "content": "## Network interface information" + (" (restored)" if not changes else ""),
-                        "embeds": embeds,
-                    }
-                )
-            self.logger.info("sent interface update to Discord")
+        changes = self.compare_states(self._previous_state, current_state)
+        if changes:
+            self._pending_interface_update = True
+            self._previous_state = current_state
+
+        if self._pending_interface_update and await self._send_interface_update(current_state, restored=not changes):
             self._pending_interface_update = False
 
 

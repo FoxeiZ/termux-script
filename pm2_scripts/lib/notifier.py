@@ -19,6 +19,11 @@ _RETRYABLE_HTTP_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _WEBHOOK_MAX_RETRIES: int = 3
 _WEBHOOK_MAX_BACKOFF: float = 60.0
 _EMBED_FIELD_MAX_LENGTH: int = 1024
+_DEFAULT_REQUEST_TIMEOUT: float = 10.0
+
+
+def _format_error(exc: BaseException) -> str:
+    return str(exc) or type(exc).__name__
 
 
 def _parse_retry_after_seconds(retry_after: str | None) -> float | None:
@@ -49,12 +54,22 @@ class DiscordNotifier:
         plugin_name: str,
         retry_delay: float,
         logger: Any,
+        request_timeout: float = _DEFAULT_REQUEST_TIMEOUT,
     ) -> None:
         self.webhook_url = webhook_url
         self.plugin_name = plugin_name
         self.retry_delay = max(1.0, retry_delay)
+        self.request_timeout = max(1.0, request_timeout)
         self.logger = logger
         self._message_id: str | None = None
+
+    @property
+    def message_id(self) -> str | None:
+        return self._message_id
+
+    @message_id.setter
+    def message_id(self, value: str | None) -> None:
+        self._message_id = value
 
     async def request(
         self,
@@ -67,7 +82,7 @@ class DiscordNotifier:
         files_payload: dict[str, tuple[str, bytes, str]] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any] | None:
-        request_timeout = timeout if timeout is not None else float(self.retry_delay)
+        request_timeout = timeout if timeout is not None else self.request_timeout
 
         for attempt in range(1, _WEBHOOK_MAX_RETRIES + 1):
             try:
@@ -126,6 +141,7 @@ class DiscordNotifier:
                     await asyncio.sleep(delay)
 
             except (httpx.RequestError, TimeoutError) as exc:
+                err_detail = _format_error(exc)
                 if attempt >= _WEBHOOK_MAX_RETRIES:
                     self.logger.error(
                         "http %s %s failed for plugin %s after %d attempts: %s",
@@ -133,7 +149,7 @@ class DiscordNotifier:
                         url,
                         self.plugin_name,
                         _WEBHOOK_MAX_RETRIES,
-                        exc,
+                        err_detail,
                     )
                     raise
 
@@ -147,7 +163,7 @@ class DiscordNotifier:
                     self.plugin_name,
                     attempt,
                     _WEBHOOK_MAX_RETRIES,
-                    exc,
+                    err_detail,
                     delay,
                 )
                 await asyncio.sleep(delay)
